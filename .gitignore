@@ -1,0 +1,42 @@
+# C++ / CMake build artifacts
+build/
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+Testing/
+*.cmake.in
+install_manifest.txt
+compile_commands.json
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+
+# Debug symbols / profiling
+*.dSYM/
+*.pdb
+*.ilk
+*.exp
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
