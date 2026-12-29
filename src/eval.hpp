@@ -1,5 +1,6 @@
-// eval.hpp — static evaluation: material + piece-square tables with
-// tapered middlegame/endgame interpolation.
+// eval.hpp — static evaluation: material + piece-square tables, pawn
+// structure (doubled / isolated / passed / connected passed) and piece
+// mobility, with tapered middlegame/endgame interpolation.
 #pragma once
 
 #include "board.hpp"
