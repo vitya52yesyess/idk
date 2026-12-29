@@ -56,7 +56,10 @@ void UCI::startSearch(const SearchLimits& limits, const std::vector<Move>& searc
     SearchLimits adjusted = limits;
     adjusted.rootFilter = searchMoves;
     searcher_.board = board_;
-    searcher_.clear();
+    // Reset only the per-search state. Keeping the transposition table lets
+    // entries found while thinking about the previous move be reused, which
+    // is worth a noticeable amount of depth in blitz time controls.
+    searcher_.prepareSearch();
     searching_ = true;
     searchThread_ = std::thread([this, adjusted]() {
         const SearchResult result = searcher_.searchBackground(adjusted);

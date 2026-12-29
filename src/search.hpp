@@ -63,12 +63,17 @@ class Searcher {
     TranspositionTable tt;
 
     void clear();
+    // Reset the per-search state (stop flag, killers, history, PV counters)
+    // while keeping the transposition table. UCI calls this before every
+    // `go`, so hash entries carry over from one move to the next; clear()
+    // stays for ucinewgame and "Clear Hash".
+    void prepareSearch();
     void setHashSize(size_t megabytes) { tt.resize(megabytes); }
 
     // Runs iterative deepening. Prints "info ..." lines to stdout.
     SearchResult search(const SearchLimits& limits);
-    // Background variant: clear() has already prepared the stop flag, so an
-    // immediate UCI stop cannot be overwritten when the thread starts.
+    // Background variant: prepareSearch() has already cleared the stop flag,
+    // so an immediate UCI stop cannot be overwritten when the thread starts.
     SearchResult searchBackground(const SearchLimits& limits);
     void requestStop() { stopFlag_.store(true); }
 
@@ -89,6 +94,15 @@ class Searcher {
     int quiescence(int alpha, int beta, int ply);
     void orderMoves(Move* moves, int n, Move ttMove, int ply);
     int evaluateSideToMove();
+    // Late-move reduction for `moveCount`-th move at `depth` (always >= 1 and
+    // never deeper than depth - 2, so the reduced depth stays >= 1).
+    int lmrReduction(int depth, int moveCount) const;
+    // True when the previous ply was a null move, which stops null moves
+    // from chaining.
+    bool lastMoveWasNull() const;
+    // Halve the history counters between iterations: keeps them inside int
+    // range on long searches and lets recent results dominate.
+    void ageHistory();
 };
 
 }  // namespace idk

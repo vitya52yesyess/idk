@@ -2,13 +2,72 @@
 #include "search.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <sstream>
 
 #include "eval.hpp"
 #include "output.hpp"
 
 namespace idk {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Pruning parameters.
+//
+// These are the knobs to tune. The conditions they belong to are the
+// conventional ones; only the thresholds and the reduction size are
+// engine-specific.
+// ---------------------------------------------------------------------------
+
+// Late move reductions: quiet moves searched after the first few are reduced
+// in non-PV nodes, never in check and never when they give check.
+constexpr int kLmrMinDepth = 3;    // only reduce from depth 3 upwards
+constexpr int kLmrFirstMoves = 4;  // the first four legal moves stay unreduced
+constexpr int kLmrMaxMove = 64;    // move indices above this share one entry
+
+// Null move pruning: R grows with depth. Requires a side with non-pawn
+// material, which keeps pawn endgames (the zugzwang case) out of it.
+constexpr int kNmpMinDepth = 3;
+constexpr int kNmpDeepDepth = 6;
+constexpr int kNmpReduction = 2;
+constexpr int kNmpDeepReduction = 3;
+
+// Shallowest depth at which any pruning heuristic needs to know whether the
+// side to move is in check. Most nodes are shallower than this, so the
+// attack lookup is skipped for them.
+constexpr int kPruningMinDepth = std::min(kNmpMinDepth, kLmrMinDepth);
+
+// Aspiration windows around the previous iteration's score.
+constexpr int kAspMinDepth = 5;  // earlier iterations use a full window
+constexpr int kAspWindow = 25;   // initial half-window in centipawns
+
+using LmrTable = std::array<std::array<int, kLmrMaxMove>, MAX_PLY>;
+
+// Classic logarithmic reduction curve:
+//     r = 0.5 + ln(depth) * ln(moveCount) / 2
+// It grows slowly with both the depth and the move number, which is what
+// keeps late moves at shallow depth and early moves at deep depth honest.
+LmrTable buildLmrTable() {
+    LmrTable table{};
+    for (int d = 2; d < MAX_PLY; ++d)
+        for (int m = 2; m < kLmrMaxMove; ++m) {
+            const double r = 0.5 + std::log(static_cast<double>(d)) *
+                                       std::log(static_cast<double>(m)) / 2.0;
+            if (r >= 1.0) table[d][m] = static_cast<int>(r);
+        }
+    return table;
+}
+
+// Built once on first use and read-only afterwards, so there is no static
+// initialisation order to get wrong and no mutable shared state.
+const LmrTable& lmrTable() {
+    static const LmrTable table = buildLmrTable();
+    return table;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Transposition table
@@ -67,8 +126,12 @@ void TranspositionTable::store(uint64_t key, int depth, int score, uint8_t flag,
 // ---------------------------------------------------------------------------
 
 void Searcher::clear() {
-    stopFlag_.store(false);
     tt.clear();
+    prepareSearch();
+}
+
+void Searcher::prepareSearch() {
+    stopFlag_.store(false);
     for (int i = 0; i < MAX_PLY; ++i) {
         killers_[i][0] = Move{};
         killers_[i][1] = Move{};
@@ -79,6 +142,25 @@ void Searcher::clear() {
             for (int t = 0; t < 64; ++t) history_[c][f][t] = 0;
     nodes_ = 0;
     selDepth_ = 0;
+}
+
+void Searcher::ageHistory() {
+    for (int c = 0; c < 2; ++c)
+        for (int f = 0; f < 64; ++f)
+            for (int t = 0; t < 64; ++t) history_[c][f][t] /= 2;
+}
+
+int Searcher::lmrReduction(int depth, int moveCount) const {
+    const LmrTable& table = lmrTable();
+    const int d = std::min(depth, MAX_PLY - 1);
+    const int m = std::min(moveCount, kLmrMaxMove - 1);
+    // Always reduce by at least one ply, and never so far that the reduced
+    // depth would drop below 1.
+    return std::clamp(table[d][m] < 1 ? 1 : table[d][m], 1, std::max(1, depth - 2));
+}
+
+bool Searcher::lastMoveWasNull() const {
+    return !board.history.empty() && board.history.back().move.isNull();
 }
 
 bool Searcher::shouldStop() {
@@ -147,7 +229,9 @@ int Searcher::quiescence(int alpha, int beta, int ply) {
     int standPat = -INF_SCORE;
     if (!inChk) {
         standPat = evaluateSideToMove();
-        if (standPat >= beta) return beta;
+        // Fail soft: report the real stand-pat value, not beta, so that the
+        // caller (and the transposition table above it) keeps the full bound.
+        if (standPat >= beta) return standPat;
         if (standPat > alpha) alpha = standPat;
     }
 
@@ -166,7 +250,7 @@ int Searcher::quiescence(int alpha, int beta, int ply) {
         const int score = -quiescence(-beta, -alpha, ply + 1);
         board.unmakeMove();
         if (shouldStop()) return alpha;
-        if (score >= beta) return beta;
+        if (score >= beta) return score;
         if (score > alpha) alpha = score;
     }
 
@@ -197,21 +281,31 @@ int Searcher::negamax(int depth, int alpha, int beta, int ply) {
     if (ply > selDepth_) selDepth_ = ply;
     if ((nodes_ & 2047) == 0 && shouldStop()) return 0;
 
+    // Only the 50-move draw test, null-move pruning and late move reductions
+    // care whether the side to move is in check, and the two heuristics only
+    // from kPruningMinDepth upwards. Most nodes are shallower, so the attack
+    // lookup is skipped for them; where it is needed it is done exactly once.
+    const bool inCheck = (depth >= kPruningMinDepth || (ply > 0 && board.halfmove >= 100))
+                             ? board.inCheck(board.side)
+                             : false;
+
     // Draws: 50-move rule (mate takes precedence, so skip while in check
     // and let move generation decide), repetition, dead material.
     if (ply > 0) {
-        if (board.halfmove >= 100 && !board.inCheck(board.side)) return 0;
+        if (board.halfmove >= 100 && !inCheck) return 0;
         if (board.repetitionCount() >= 3) return 0;
         if (board.insufficientMaterial()) return 0;
     }
 
     if (depth <= 0) return quiescence(alpha, beta, ply);
 
-    // Transposition table probe.
+    // Transposition table probe. The move is always useful for ordering, but
+    // a cutoff is only taken below the root: at ply 0 the caller reads the
+    // principal variation out of pvTable_[0], which a cutoff would leave empty.
     Move ttMove;
     if (TTEntry* e = tt.probe(board.key)) {
         ttMove = e->bestMove;
-        if (e->depth >= depth) {
+        if (ply > 0 && e->depth >= depth) {
             int score = e->score;
             if (score > MATE_SCORE - 1000) score -= ply;
             if (score < -(MATE_SCORE - 1000)) score += ply;
@@ -221,11 +315,43 @@ int Searcher::negamax(int depth, int alpha, int beta, int ply) {
         }
     }
 
+    // A node is a PV node while its window is wider than one point. Under
+    // PVS every node except the first move at each ply is searched with a
+    // null window, so this is false almost everywhere below the root.
+    const bool isPv = (beta - alpha) > 1;
+
+    // ---- Null move pruning ----
+    // Give the turn to the opponent without moving. If the position still
+    // holds up, this node cannot produce a useful move. Rejected while in
+    // check, in PV nodes, without non-pawn material (pawn endgames are where
+    // zugzwang bites) and directly after another null move, so null moves
+    // never chain.
+    if (ply > 0 && depth >= kNmpMinDepth && !inCheck && !isPv &&
+        board.nonPawnMaterial(board.side) != 0 && !lastMoveWasNull()) {
+        if (evaluateSideToMove() >= beta) {
+            const int R = (depth >= kNmpDeepDepth) ? kNmpDeepReduction : kNmpReduction;
+            board.makeNullMove();
+            int score = -negamax(depth - 1 - R, -beta, -beta + 1, ply + 1);
+            board.unmakeNullMove();
+            if (shouldStop()) return 0;
+            if (score >= beta) {
+                // A mate reached only because the opponent skipped a turn is
+                // not proven, so report the cutoff bound instead.
+                if (score >= MATE_SCORE - 1000) score = beta;
+                return score;
+            }
+        }
+    }
+
     Move moves[MAX_MOVES];
     const int n = board.generateMoves(moves);
     orderMoves(moves, n, ttMove, ply);
 
     const int alphaOrig = alpha;
+    // Captured before the first makeMove flips board.side: killer and history
+    // bookkeeping below runs after makeMove/unmakeMove and must be charged to
+    // the side that actually played the move.
+    const int us = board.side;
     Move bestMove;
     int bestScore = -INF_SCORE;
     int legalCount = 0;
@@ -241,7 +367,32 @@ int Searcher::negamax(int depth, int alpha, int beta, int ply) {
             continue;
         }
         ++legalCount;
-        const int score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+
+        // Late move reductions. Applied to quiet moves that come late in the
+        // ordering, in a non-PV node, at a deep enough position, when neither
+        // side is in check. `board.inCheck(board.side)` asks "did this move
+        // give check?" because makeMove already handed the turn over; it sits
+        // last on purpose, since it costs a second attack lookup and only
+        // runs for moves that every cheaper condition has qualified.
+        int reduction = 0;
+        if (legalCount > kLmrFirstMoves && depth >= kLmrMinDepth && !isPv && !inCheck &&
+            !moves[i].isCapture() && !moves[i].isPromotion() && !board.inCheck(board.side))
+            reduction = lmrReduction(depth, legalCount);
+
+        int score;
+        if (legalCount == 1) {
+            score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+        } else {
+            // Principal variation search: probe with a null window around the
+            // current alpha. Only a move that beats alpha is worth a second
+            // look, first unreduced and then, inside a real PV, on the full
+            // window to get an exact score.
+            score = -negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
+            if (score > alpha && reduction > 0)
+                score = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1);
+            if (score > alpha && score < beta)
+                score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+        }
         board.unmakeMove();
         if (shouldStop()) return 0;
 
@@ -265,7 +416,7 @@ int Searcher::negamax(int depth, int alpha, int beta, int ply) {
                     killers_[ply][1] = killers_[ply][0];
                     killers_[ply][0] = moves[i];
                 }
-                history_[board.side][moves[i].from()][moves[i].to()] += depth * depth;
+                history_[us][moves[i].from()][moves[i].to()] += depth * depth;
             }
             tt.store(board.key, depth, bestScore, TT_LOWER, bestMove, ply);
             return bestScore;
@@ -273,7 +424,8 @@ int Searcher::negamax(int depth, int alpha, int beta, int ply) {
     }
 
     if (legalCount == 0) {
-        // Checkmate or stalemate.
+        // Checkmate or stalemate. `inCheck` is deliberately not computed at
+        // shallow depth, so ask the board directly on this rare path.
         return board.inCheck(board.side) ? -MATE_SCORE + ply : 0;
     }
     if (board.halfmove >= 100) return 0;  // in-check case with legal moves
@@ -326,6 +478,7 @@ SearchResult Searcher::searchImpl(const SearchLimits& limits, bool resetStop) {
     Move bestMove = rootMoves[0];
     int bestScore = 0;
     int completedDepth = 0;
+    int prevScore = 0;
     std::vector<Move> bestPv;
 
     for (int depth = 1; depth <= limits_.maxDepth; ++depth) {
@@ -337,10 +490,44 @@ SearchResult Searcher::searchImpl(const SearchLimits& limits, bool resetStop) {
             if (elapsed >= limits_.softTimeMs) break;
         }
 
-        const int score = negamax(depth, -INF_SCORE, INF_SCORE, 0);
+        ageHistory();
+
+        // Aspiration windows. Consecutive iteration scores rarely differ by
+        // much, so search inside a narrow window around the previous score
+        // and widen only when the search fails outside it. A full window is
+        // kept while the score is still unstable and whenever the previous
+        // iteration reported a mate, which no window can bound usefully.
+        int window = kAspWindow;
+        int aspAlpha = -INF_SCORE;
+        int aspBeta = INF_SCORE;
+        if (depth >= kAspMinDepth && prevScore > -(MATE_SCORE - 1000) &&
+            prevScore < MATE_SCORE - 1000) {
+            aspAlpha = prevScore - window;
+            aspBeta = prevScore + window;
+        }
+
+        int score = 0;
+        for (;;) {
+            score = negamax(depth, aspAlpha, aspBeta, 0);
+            if (shouldStop()) break;
+            if (score <= aspAlpha) {
+                // Fail low: the true score is at most `score`, so move the
+                // window down and pull the upper edge in.
+                if (aspAlpha > -INF_SCORE) aspBeta = (aspAlpha + aspBeta) / 2;
+                aspAlpha = std::max(-INF_SCORE, score - window);
+            } else if (score >= aspBeta) {
+                aspBeta = std::min(INF_SCORE, score + window);
+            } else {
+                break;  // inside the window: the score is exact
+            }
+            window += window / 2 + 5;
+            // With aspAlpha at -INF a fail low is impossible and with aspBeta
+            // at +INF a fail high is impossible, so this loop always ends.
+        }
         if (shouldStop()) break;  // discard the partial iteration
 
         bestScore = score;
+        prevScore = score;
         completedDepth = depth;
         if (pvLength_[0] > 0) bestMove = pvTable_[0][0];
         bestPv.clear();

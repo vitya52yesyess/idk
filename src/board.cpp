@@ -589,6 +589,42 @@ void Board::unmakeMove() {
     }
 }
 
+void Board::makeNullMove() {
+    Undo u;
+    u.move = Move{};  // null marker: no from/to square, code == 0
+    u.captured = NONE;
+    u.castling = castling;
+    u.ep = ep;
+    u.halfmove = halfmove;
+    u.key = key;
+
+    // Only the side to move and a possible en passant target change. Piece
+    // placement and castling rights are untouched, so no other key term moves.
+    key ^= zobristSide;
+    if (ep != -1 && hasLegalEnPassantCapture()) key ^= zobristEp[fileOf(ep)];
+    ep = -1;
+    // The halfmove clock is deliberately left alone: a null move is not a
+    // real move and must never bring the 50-move rule closer.
+    if (side == BLACK) fullmove++;
+    side = opposite(side);
+
+    history.push_back(u);
+    gameHistory.push_back(key);
+}
+
+void Board::unmakeNullMove() {
+    const Undo u = history.back();
+    history.pop_back();
+    gameHistory.pop_back();
+
+    side = opposite(side);
+    castling = u.castling;
+    ep = u.ep;
+    halfmove = u.halfmove;
+    key = u.key;
+    if (side == BLACK) fullmove--;
+}
+
 bool Board::parseMove(const std::string& uci, Move& out) {
     if (uci.size() < 4 || uci.size() > 5) return false;
     auto parseSq = [](const std::string& s, size_t pos) -> Square {

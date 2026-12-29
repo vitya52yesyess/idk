@@ -12,6 +12,7 @@ file(WRITE "${INPUT_FILE}"
 isready
 position startpos moves e2e4 e7e5 g1f3
 go depth 3
+bench 4
 ")
 
 execute_process(
@@ -25,7 +26,11 @@ execute_process(
 
 file(READ "${OUTPUT_FILE}" OUT)
 
-foreach(EXPECTED "uciok" "readyok" "bestmove")
+# "go" is asynchronous: stdin reaches EOF right after it, so the search may be
+# cut short and the move it reports is not deterministic. "bench" is handled
+# on the main thread and first joins any running search, which makes both its
+# own output and the preceding "bestmove" line deterministic.
+foreach(EXPECTED "uciok" "readyok" "bestmove" "info depth 4" "bench depth 4")
   string(FIND "${OUT}" "${EXPECTED}" POS)
   if(POS EQUAL -1)
     message(FATAL_ERROR "UCI smoke test failed: missing '${EXPECTED}' in output:\n${OUT}")

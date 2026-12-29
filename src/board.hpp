@@ -51,6 +51,13 @@ class Board {
     std::string toString() const;  // pretty-printed diagram
 
     Square kingSquare(int color) const { return lsb(pieces[color][KING]); }
+
+    // All pieces of `color` except pawns and the king. Null-move pruning uses
+    // this to stay out of pawn endgames, where zugzwang is common.
+    Bitboard nonPawnMaterial(int color) const {
+        return pieces[color][KNIGHT] | pieces[color][BISHOP] | pieces[color][ROOK] |
+               pieces[color][QUEEN];
+    }
     bool isSquareAttacked(Square sq, int byColor) const;
     bool inCheck(int color) const { return isSquareAttacked(kingSquare(color), opposite(color)); }
 
@@ -62,6 +69,12 @@ class Board {
 
     void makeMove(Move m);
     void unmakeMove();
+
+    // Null move: hand the turn to the opponent without moving a piece. It is
+    // recorded with a null Move (code 0), so `history.back().move.isNull()`
+    // tells the search that the previous ply was a null move.
+    void makeNullMove();
+    void unmakeNullMove();
 
     // Find a legal move by its UCI string ("e2e4", "e7e8q", "e1g1").
     bool parseMove(const std::string& uci, Move& out);
